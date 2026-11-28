@@ -15,6 +15,7 @@
     }
   },
   "version": "@VERSION@",
+  "manifest_version": 2,
   "api_version": 2,
   "architecture": "@ARCH@",
   "device_variants": ["pcie", "cube"],
@@ -23,7 +24,7 @@
   "author": "OneKVM",
   "homepage": "https://github.com/onekvm/onekvm-extension-nanokvm-oled",
   "entrypoint": "bin/onekvm-nanokvm-oled",
-  "permissions": ["device-i2c"],
+  "permissions": ["device-i2c", "storage-transaction-write"],
   "routes": [{"path":"assets","backend":"unix","socket":"assets.sock","auth":"session"}],
   "capabilities": [],
   "services": [{

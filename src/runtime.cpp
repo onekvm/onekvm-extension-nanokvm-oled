@@ -263,12 +263,15 @@ bool validPlaybackName(std::string_view name) {
 
 bool readPlaybackRequest(const std::filesystem::path &requestPath,
                          std::string &name) {
-  std::ifstream file(requestPath);
-  if (!file)
+  auto pending = requestPath;
+  pending += ".active";
+  std::error_code error;
+  std::filesystem::rename(requestPath, pending, error);
+  if (error)
     return false;
+  std::ifstream file(pending);
   std::getline(file, name);
-  std::error_code ignored;
-  std::filesystem::remove(requestPath, ignored);
+  std::filesystem::remove(pending, error);
   return validPlaybackName(name);
 }
 
@@ -601,8 +604,9 @@ bool runDisplay(const Options &options, std::string &error) {
                                                      : Clock::time_point::max();
   auto nextShift = Clock::now() + options.shiftInterval;
   const char *extensionData = std::getenv("ONEKVM_EXTENSION_DATA");
-  const std::filesystem::path requestPath = extensionData != nullptr
-      ? std::filesystem::path(extensionData) / ".play.request"
+  const char *extensionSocket = std::getenv("ONEKVM_EXTENSION_SOCKET");
+  const std::filesystem::path requestPath = extensionSocket != nullptr && extensionData != nullptr
+      ? std::filesystem::path(extensionSocket) / ".play.request"
       : std::filesystem::path{};
   source.setWakeFd(options.playbackWake);
   int shiftIndex = 0;

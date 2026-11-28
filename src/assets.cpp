@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <cctype>
 #include <cstdint>
 #include <cstring>
@@ -14,11 +15,13 @@
 #include <dirent.h>
 #include <filesystem>
 #include <fstream>
+#include <poll.h>
 #include <sstream>
 #include <string_view>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <cstdio>
 #include <fcntl.h>
@@ -31,6 +34,7 @@ extern std::atomic_bool stopped;
 namespace {
 constexpr std::size_t maxHeaderBytes = 64U * 1024U;
 constexpr std::size_t maxAssetBytes = 32U * 1024U * 1024U;
+using Clock = std::chrono::steady_clock;
 
 std::string configPath() {
   const char *directory = std::getenv("ONEKVM_EXTENSION_CONFIG");
@@ -43,6 +47,11 @@ struct Request {
   std::string target;
   std::unordered_map<std::string, std::string> headers;
   std::string bufferedBody;
+};
+
+struct AssetStore {
+  std::filesystem::path root;
+  std::filesystem::path runtime;
 };
 
 class FileLock {
@@ -65,6 +74,54 @@ public:
 private:
   int fd_ = -1;
   bool locked_ = false;
+};
+
+bool sendAll(int fd, const char *data, std::size_t size);
+
+class UserdataWrite {
+public:
+  UserdataWrite() = default;
+  UserdataWrite(const UserdataWrite &) = delete;
+  UserdataWrite &operator=(const UserdataWrite &) = delete;
+
+  bool begin() {
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    constexpr char path[] = "/run/onekvm/extension-userdata-write.sock";
+    std::memcpy(address.sun_path, path, sizeof(path));
+    const timeval timeout{15, 0};
+    return fd_ >= 0 &&
+           ::setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0 &&
+           ::setsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == 0 &&
+           ::connect(fd_, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0 &&
+           sendAll(fd_, "W", 1) && acknowledged();
+  }
+
+  bool finish() const {
+    return ::shutdown(fd_, SHUT_WR) == 0 && acknowledged();
+  }
+
+  ~UserdataWrite() {
+    if (fd_ >= 0)
+      ::close(fd_);
+  }
+
+private:
+  bool acknowledged() const {
+    std::array<char, 3> reply{};
+    std::size_t received = 0;
+    while (received < reply.size()) {
+      const ssize_t count = ::read(fd_, reply.data() + received, reply.size() - received);
+      if (count < 0 && errno == EINTR)
+        continue;
+      if (count <= 0)
+        return false;
+      received += static_cast<std::size_t>(count);
+    }
+    return std::string_view(reply.data(), reply.size()) == "ok\n";
+  }
+
+  int fd_ = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
 };
 
 std::string base64(std::string_view input) {
@@ -223,19 +280,38 @@ bool readRequest(int fd, Request &result, std::string &error) {
   return true;
 }
 
-bool readMore(int fd, std::string &buffer, std::string &error) {
-  std::array<char, 8192> incoming{};
+ssize_t readBody(int fd, char *buffer, std::size_t size,
+                 Clock::time_point deadline, std::string &error) {
   while (true) {
-    const ssize_t count = ::read(fd, incoming.data(), incoming.size());
-    if (count < 0 && errno == EINTR)
+    const auto remaining = deadline - Clock::now();
+    if (remaining <= Clock::duration::zero()) {
+      error = "asset upload timed out";
+      return -1;
+    }
+    pollfd input{fd, POLLIN, 0};
+    const auto wait = std::chrono::ceil<std::chrono::milliseconds>(remaining);
+    const int ready = ::poll(&input, 1, static_cast<int>(wait.count()));
+    if (ready == 0 || (ready < 0 && errno == EINTR))
+      continue;
+    const ssize_t count = ready > 0 ? ::recv(fd, buffer, size, MSG_DONTWAIT) : -1;
+    if (ready > 0 && count < 0 && (errno == EINTR || errno == EAGAIN))
       continue;
     if (count <= 0) {
       error = "incomplete request body";
-      return false;
+      return -1;
     }
-    buffer.append(incoming.data(), static_cast<std::size_t>(count));
-    return true;
+    return count;
   }
+}
+
+bool readMore(int fd, std::string &buffer, Clock::time_point deadline,
+              std::string &error) {
+  std::array<char, 8192> incoming{};
+  const ssize_t count = readBody(fd, incoming.data(), incoming.size(), deadline, error);
+  if (count < 0)
+    return false;
+  buffer.append(incoming.data(), static_cast<std::size_t>(count));
+  return true;
 }
 
 bool writeBytes(std::ofstream &file, const char *data, std::size_t size,
@@ -255,7 +331,7 @@ bool writeBytes(std::ofstream &file, const char *data, std::size_t size,
 
 bool readFixedBody(int fd, std::string buffer, std::size_t contentLength,
                    std::ofstream &file, std::size_t &total,
-                   std::string &error) {
+                   Clock::time_point deadline, std::string &error) {
   if (contentLength > maxAssetBytes) {
     error = "asset is too large";
     return false;
@@ -267,13 +343,9 @@ bool readFixedBody(int fd, std::string buffer, std::size_t contentLength,
   std::array<char, 16U * 1024U> incoming{};
   while (total < contentLength) {
     const std::size_t wanted = std::min(incoming.size(), contentLength - total);
-    const ssize_t count = ::read(fd, incoming.data(), wanted);
-    if (count < 0 && errno == EINTR)
-      continue;
-    if (count <= 0) {
-      error = "incomplete request body";
+    const ssize_t count = readBody(fd, incoming.data(), wanted, deadline, error);
+    if (count < 0)
       return false;
-    }
     if (!writeBytes(file, incoming.data(), static_cast<std::size_t>(count),
                     total, error))
       return false;
@@ -282,7 +354,8 @@ bool readFixedBody(int fd, std::string buffer, std::size_t contentLength,
 }
 
 bool readChunkedBody(int fd, std::string buffer, std::ofstream &file,
-                     std::size_t &total, std::string &error) {
+                     std::size_t &total, Clock::time_point deadline,
+                     std::string &error) {
   while (true) {
     std::size_t lineEnd = buffer.find("\r\n");
     while (lineEnd == std::string::npos) {
@@ -290,7 +363,7 @@ bool readChunkedBody(int fd, std::string buffer, std::ofstream &file,
         error = "invalid chunk header";
         return false;
       }
-      if (!readMore(fd, buffer, error))
+      if (!readMore(fd, buffer, deadline, error))
         return false;
       lineEnd = buffer.find("\r\n");
     }
@@ -316,7 +389,7 @@ bool readChunkedBody(int fd, std::string buffer, std::ofstream &file,
 
     std::size_t remaining = chunkSize;
     while (remaining > 0) {
-      if (buffer.empty() && !readMore(fd, buffer, error))
+      if (buffer.empty() && !readMore(fd, buffer, deadline, error))
         return false;
       const std::size_t count = std::min(buffer.size(), remaining);
       if (!writeBytes(file, buffer.data(), count, total, error))
@@ -324,9 +397,11 @@ bool readChunkedBody(int fd, std::string buffer, std::ofstream &file,
       buffer.erase(0, count);
       remaining -= count;
     }
-    while (buffer.size() < 2 && readMore(fd, buffer, error)) {
+    while (buffer.size() < 2) {
+      if (!readMore(fd, buffer, deadline, error))
+        return false;
     }
-    if (buffer.size() < 2 || buffer.compare(0, 2, "\r\n") != 0) {
+    if (buffer.compare(0, 2, "\r\n") != 0) {
       error = "invalid chunk terminator";
       return false;
     }
@@ -350,28 +425,28 @@ bool validAssetFile(const std::filesystem::path &path, std::uintmax_t size,
   return static_cast<bool>(file) && inspectOan(file, size, info);
 }
 
-void listAssets(int fd, const std::filesystem::path &root) {
-  // The data directory may be provisioned read-only by the package manager;
-  // keep the coordination file beside it, in the extension-owned app-data
-  // directory, instead of requiring a hidden file in the asset collection.
-  FileLock lock(root.parent_path() / ".assets.lock", LOCK_SH);
+void listAssets(int fd, const AssetStore &store) {
+  FileLock lock(store.runtime / ".assets.lock", LOCK_SH);
   if (!lock) {
     response(fd, "503 Service Unavailable", "text/plain", "asset store busy");
     return;
   }
   std::string output = "[";
   bool first = true;
-  DIR *directory = ::opendir(root.c_str());
+  DIR *directory = ::opendir(store.root.c_str());
   if (directory == nullptr) {
-    response(fd, "500 Internal Server Error", "text/plain",
-             "could not read asset store");
+    if (errno == ENOENT)
+      response(fd, "200 OK", "application/json", "[]");
+    else
+      response(fd, "500 Internal Server Error", "text/plain",
+               "could not read asset store");
     return;
   }
   while (const dirent *entry = ::readdir(directory)) {
     const std::string filename(entry->d_name);
     if (!safeName(filename))
       continue;
-    const std::filesystem::path path = root / filename;
+    const std::filesystem::path path = store.root / filename;
     struct stat information{};
     if (::stat(path.c_str(), &information) < 0 || !S_ISREG(information.st_mode))
       continue;
@@ -403,20 +478,20 @@ void listAssets(int fd, const std::filesystem::path &root) {
   response(fd, "200 OK", "application/json", output);
 }
 
-void getAsset(int fd, const std::filesystem::path &root,
+void getAsset(int fd, const AssetStore &store,
               std::string_view target) {
   const std::string name(target.substr(1));
   if (!safeName(name)) {
     response(fd, "400 Bad Request", "text/plain", "invalid name");
     return;
   }
-  FileLock lock(root.parent_path() / ".assets.lock", LOCK_SH);
+  FileLock lock(store.runtime / ".assets.lock", LOCK_SH);
   if (!lock) {
     response(fd, "503 Service Unavailable", "text/plain", "asset store busy");
     return;
   }
   std::error_code error;
-  const std::filesystem::path path = root / name;
+  const std::filesystem::path path = store.root / name;
   const std::uintmax_t size = std::filesystem::file_size(path, error);
   OanInfo info{};
   if (error || !validAssetFile(path, size, info)) {
@@ -426,7 +501,7 @@ void getAsset(int fd, const std::filesystem::path &root,
   fileResponse(fd, path, size);
 }
 
-void deleteAsset(int fd, const std::filesystem::path &root,
+void deleteAsset(int fd, const AssetStore &store,
                  std::string_view target) {
   const std::string name(target.substr(1));
   if (!safeName(name)) {
@@ -445,29 +520,40 @@ void deleteAsset(int fd, const std::filesystem::path &root,
              "{\"error\":\"asset_in_use\"}");
     return;
   }
-  FileLock lock(root.parent_path() / ".assets.lock", LOCK_EX);
+  FileLock lock(store.runtime / ".assets.lock", LOCK_EX);
   if (!lock) {
     response(fd, "503 Service Unavailable", "text/plain", "asset store busy");
     return;
   }
   std::error_code fileError;
-  const auto path = root / name;
+  const auto path = store.root / name;
   const auto size = std::filesystem::file_size(path, fileError);
   OanInfo info{};
   if (fileError || !validAssetFile(path, size, info)) {
     response(fd, "404 Not Found", "text/plain", "not found");
     return;
   }
+  UserdataWrite lease;
+  if (!lease.begin()) {
+    response(fd, "503 Service Unavailable", "text/plain", "asset store is not writable");
+    return;
+  }
   std::error_code removeError;
-  if (!std::filesystem::remove(path, removeError) || removeError) {
+  const bool removed = std::filesystem::remove(path, removeError);
+  const bool released = lease.finish();
+  if (!removed || removeError) {
     response(fd, "500 Internal Server Error", "text/plain",
              removeError ? removeError.message() : "could not delete asset");
+    return;
+  }
+  if (!released) {
+    response(fd, "503 Service Unavailable", "text/plain", "could not finish asset write");
     return;
   }
   response(fd, "200 OK", "application/json", "{\"status\":\"deleted\"}");
 }
 
-void renameAsset(int fd, const std::filesystem::path &root,
+void renameAsset(int fd, const AssetStore &store,
                  const Request &request) {
   const std::string prefix = "/rename?name=";
   const std::string separator = "&new_name=";
@@ -495,13 +581,13 @@ void renameAsset(int fd, const std::filesystem::path &root,
              "{\"error\":\"asset_in_use\"}");
     return;
   }
-  FileLock lock(root.parent_path() / ".assets.lock", LOCK_EX);
+  FileLock lock(store.runtime / ".assets.lock", LOCK_EX);
   if (!lock) {
     response(fd, "503 Service Unavailable", "text/plain", "asset store busy");
     return;
   }
-  const auto oldPath = root / oldName;
-  const auto newPath = root / newName;
+  const auto oldPath = store.root / oldName;
+  const auto newPath = store.root / newName;
   std::error_code fileError;
   const auto size = std::filesystem::file_size(oldPath, fileError);
   OanInfo info{};
@@ -519,15 +605,25 @@ void renameAsset(int fd, const std::filesystem::path &root,
              fileError ? fileError.message() : "{\"error\":\"asset_exists\"}");
     return;
   }
+  UserdataWrite lease;
+  if (!lease.begin()) {
+    response(fd, "503 Service Unavailable", "text/plain", "asset store is not writable");
+    return;
+  }
   std::filesystem::rename(oldPath, newPath, fileError);
+  const bool released = lease.finish();
   if (fileError) {
     response(fd, "500 Internal Server Error", "text/plain", fileError.message());
+    return;
+  }
+  if (!released) {
+    response(fd, "503 Service Unavailable", "text/plain", "could not finish asset write");
     return;
   }
   response(fd, "200 OK", "application/json", "{\"status\":\"renamed\"}");
 }
 
-void uploadAsset(int fd, const std::filesystem::path &root,
+void uploadAsset(int fd, const AssetStore &store,
                  const Request &request) {
   const std::string name = request.target.substr(13);
   if (!safeName(name)) {
@@ -559,12 +655,26 @@ void uploadAsset(int fd, const std::filesystem::path &root,
     }
   }
 
-  FileLock lock(root.parent_path() / ".assets.lock", LOCK_EX);
+  FileLock lock(store.runtime / ".assets.lock", LOCK_EX);
   if (!lock) {
     response(fd, "503 Service Unavailable", "text/plain", "asset store busy");
     return;
   }
-  const std::filesystem::path temporary = root / (name + ".partial");
+  UserdataWrite lease;
+  if (!lease.begin()) {
+    response(fd, "503 Service Unavailable", "text/plain", "asset store is not writable");
+    return;
+  }
+  // Leave time to close the upload and release the host's 15-second lease.
+  const auto deadline = Clock::now() + std::chrono::seconds(13);
+  std::error_code directoryError;
+  std::filesystem::create_directories(store.root, directoryError);
+  if (directoryError) {
+    (void)lease.finish();
+    response(fd, "500 Internal Server Error", "text/plain", directoryError.message());
+    return;
+  }
+  const std::filesystem::path temporary = store.root / (name + ".partial");
   std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
   std::size_t total = 0;
   std::string error;
@@ -580,30 +690,41 @@ void uploadAsset(int fd, const std::filesystem::path &root,
   }
   bool success = error.empty() &&
                  (chunked ? readChunkedBody(fd, request.bufferedBody, file,
-                                            total, error)
+                                            total, deadline, error)
                           : readFixedBody(fd, request.bufferedBody, contentLength,
-                                          file, total, error));
+                                          file, total, deadline, error));
   file.flush();
   success = success && file.good();
   file.close();
 
   OanInfo info{};
-  success = success && validAssetFile(temporary, total, info);
+  success = success && file.good() && validAssetFile(temporary, total, info);
+  if (success && Clock::now() >= deadline) {
+    error = "asset upload timed out";
+    success = false;
+  }
   std::error_code renameError;
   if (success)
-    std::filesystem::rename(temporary, root / name, renameError);
+    std::filesystem::rename(temporary, store.root / name, renameError);
   if (!success || renameError) {
     std::error_code removeError;
     std::filesystem::remove(temporary, removeError);
+    (void)lease.finish();
     if (renameError || error == "could not write asset")
       response(fd, "500 Internal Server Error", "text/plain",
                renameError ? renameError.message() : error);
     else if (error == "asset is too large")
       response(fd, "413 Content Too Large", "text/plain", error);
+    else if (error == "asset upload timed out")
+      response(fd, "408 Request Timeout", "text/plain", error);
     else if (!error.empty())
       response(fd, "400 Bad Request", "text/plain", error);
     else
       response(fd, "400 Bad Request", "text/plain", "invalid asset");
+    return;
+  }
+  if (!lease.finish()) {
+    response(fd, "503 Service Unavailable", "text/plain", "could not finish asset write");
     return;
   }
   response(fd, "201 Created", "application/json", "{\"status\":\"ok\"}");
@@ -618,7 +739,7 @@ void wakePlayback(int wakeFd) {
                  std::strerror(errno));
 }
 
-void requestPlayback(int fd, const std::filesystem::path &root,
+void requestPlayback(int fd, const AssetStore &store,
                      const Request &request, int wakeFd) {
   const std::string prefix = "/play?name=";
   const std::string name = request.target.substr(prefix.size());
@@ -626,21 +747,21 @@ void requestPlayback(int fd, const std::filesystem::path &root,
     response(fd, "400 Bad Request", "text/plain", "invalid name");
     return;
   }
-  FileLock lock(root.parent_path() / ".assets.lock", LOCK_SH);
+  FileLock lock(store.runtime / ".assets.lock", LOCK_SH);
   if (!lock) {
     response(fd, "503 Service Unavailable", "text/plain", "asset store busy");
     return;
   }
   std::error_code fileError;
-  const auto path = root / name;
+  const auto path = store.root / name;
   const auto size = std::filesystem::file_size(path, fileError);
   OanInfo playInfo{};
   if (fileError || !validAssetFile(path, size, playInfo)) {
     response(fd, "404 Not Found", "text/plain", "not found");
     return;
   }
-  const auto requestPath = root.parent_path() / ".play.request";
-  const auto temporary = root.parent_path() / ".play.request.partial";
+  const auto requestPath = store.runtime / ".play.request";
+  const auto temporary = store.runtime / ".play.request.partial";
   {
     std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
     if (!file || !(file << name) || !file.flush()) {
@@ -652,7 +773,8 @@ void requestPlayback(int fd, const std::filesystem::path &root,
   std::error_code renameError;
   std::filesystem::rename(temporary, requestPath, renameError);
   if (renameError) {
-    std::filesystem::remove(temporary);
+    std::error_code ignored;
+    std::filesystem::remove(temporary, ignored);
     response(fd, "500 Internal Server Error", "text/plain",
              "could not queue playback");
     return;
@@ -661,7 +783,7 @@ void requestPlayback(int fd, const std::filesystem::path &root,
   response(fd, "202 Accepted", "application/json", "{\"status\":\"queued\"}");
 }
 
-void handle(int fd, const std::filesystem::path &root, int wakeFd) {
+void handle(int fd, const AssetStore &store, int wakeFd) {
   Request request;
   std::string error;
   if (!readRequest(fd, request, error)) {
@@ -670,31 +792,31 @@ void handle(int fd, const std::filesystem::path &root, int wakeFd) {
   }
   if (request.method == "GET" &&
       (request.target == "/" || request.target.empty())) {
-    listAssets(fd, root);
+    listAssets(fd, store);
     return;
   }
   if (request.method == "GET" && request.target.size() > 1 &&
       request.target.front() == '/') {
-    getAsset(fd, root, request.target);
+    getAsset(fd, store, request.target);
     return;
   }
   if (request.method == "DELETE" && request.target.size() > 1 &&
       request.target.front() == '/') {
-    deleteAsset(fd, root, request.target);
+    deleteAsset(fd, store, request.target);
     return;
   }
   if (request.method == "POST" &&
       request.target.rfind("/upload?name=", 0) == 0) {
-    uploadAsset(fd, root, request);
+    uploadAsset(fd, store, request);
     return;
   }
   if (request.method == "POST" &&
       request.target.rfind("/rename?name=", 0) == 0) {
-    renameAsset(fd, root, request);
+    renameAsset(fd, store, request);
     return;
   }
   if (request.method == "POST" && request.target.rfind("/play?name=", 0) == 0) {
-    requestPlayback(fd, root, request, wakeFd);
+    requestPlayback(fd, store, request, wakeFd);
     return;
   }
   response(fd, "404 Not Found", "text/plain", "not found");
@@ -759,11 +881,9 @@ bool configReferencesAsset(const std::string &path, std::string_view assetName,
 
 bool runAssetServer(const std::string &socketPath, const std::string &dataPath,
                     std::string &error, int wakeFd) {
+  const AssetStore store{dataPath, std::filesystem::path(socketPath).parent_path()};
   std::error_code filesystemError;
-  std::filesystem::create_directories(
-      std::filesystem::path(socketPath).parent_path(), filesystemError);
-  if (!filesystemError)
-    std::filesystem::create_directories(dataPath, filesystemError);
+  std::filesystem::create_directories(store.runtime, filesystemError);
   if (filesystemError) {
     error = filesystemError.message();
     return false;
@@ -807,7 +927,7 @@ bool runAssetServer(const std::string &socketPath, const std::string &dataPath,
         continue;
       break;
     }
-    handle(client, dataPath, wakeFd);
+    handle(client, store, wakeFd);
     ::close(client);
   }
   ::close(server);
